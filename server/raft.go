@@ -3217,8 +3217,9 @@ var cePool = sync.Pool{
 
 // CommittedEntry is handed back to the user to apply a commit to their upper layer.
 type CommittedEntry struct {
-	Index   uint64
-	Entries []*Entry
+	Index           uint64
+	Entries         []*Entry
+	catchupSnapshot bool // Received directly from the leader beyond our committed log.
 }
 
 // Create a new CommittedEntry. When the returned entry is no longer needed, it
@@ -3240,7 +3241,7 @@ func (ce *CommittedEntry) ReturnToPool() {
 			entryPool.Put(e)
 		}
 	}
-	ce.Index, ce.Entries = 0, nil
+	ce.Index, ce.Entries, ce.catchupSnapshot = 0, nil, false
 	cePool.Put(ce)
 }
 
@@ -5257,6 +5258,8 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 				n.Unlock()
 				return
 			}
+			ce := newCommittedEntry(ae.pindex, ae.entries[:1])
+			ce.catchupSnapshot = ae.pindex > n.commit && ae.pindex > n.applied
 			n.commit = ae.pindex
 
 			if !hadPreviousSnapshot {
@@ -5265,7 +5268,7 @@ func (n *raft) processAppendEntry(ae *appendEntry, sub *subscription) {
 				n.sendCatchupSignal()
 			}
 			// Now send snapshot to upper levels. Only send the snapshot, not the peerstate entry.
-			n.apply.push(newCommittedEntry(n.commit, ae.entries[:1]))
+			n.apply.push(ce)
 			if hadPreviousSnapshot {
 				// Signal catchup only after we've sent the snapshot. That ensures the upper-layer processes the snapshot
 				// as-is and can only coalesce other catchup entries after this one.

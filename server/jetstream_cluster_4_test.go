@@ -13626,3 +13626,129 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterConsumerResetSnapshotUpdate(t *testing.T) {
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			cfg := StreamConfig{Name: "TEST", Storage: storage}
+			var store StreamStore
+			var err error
+			if storage == FileStorage {
+				store, err = newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, cfg)
+			} else {
+				store, err = newMemStore(&cfg)
+			}
+			require_NoError(t, err)
+			defer store.Stop()
+
+			cs, err := store.ConsumerStore("C", time.Time{}, &ConsumerConfig{AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			defer cs.Stop()
+			o := &consumer{store: cs}
+			js := &jetStream{}
+			before := SequencePair{Consumer: 5, Stream: 5}
+			after := SequencePair{Consumer: 2, Stream: 2}
+			require_NoError(t, cs.Update(&ConsumerState{Delivered: before, AckFloor: before}))
+			reset := &ConsumerState{Delivered: after, AckFloor: after}
+			ce := newCommittedEntry(10, []*Entry{newEntry(EntrySnapshot, encodeConsumerState(reset))})
+			defer ce.ReturnToPool()
+
+			// Replay can be older than the persisted consumer state.
+			require_NoError(t, js.applyConsumerEntries(o, ce))
+			state, err := cs.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered, before)
+			require_Equal(t, state.AckFloor, before)
+
+			ce.catchupSnapshot = true
+			require_NoError(t, js.applyConsumerEntries(o, ce))
+			state, err = cs.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered, after)
+			require_Equal(t, state.AckFloor, after)
+		})
+	}
+}
+
+func TestJetStreamClusterConsumerResetSnapshotCatchup(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	client := c.randomServer()
+	nc, js := jsClientConnect(t, client)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	for range 5 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "C", nats.ConsumerReplicas(3))
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+	consume := func(count int) {
+		t.Helper()
+		msgs, err := sub.Fetch(count, nats.MaxWait(5*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), count)
+		for _, msg := range msgs {
+			require_NoError(t, msg.AckSync())
+		}
+	}
+	waitState := func(s *Server, seq uint64) *consumer {
+		t.Helper()
+		var o *consumer
+		checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			o = mset.lookupConsumer("C")
+			if o == nil {
+				return fmt.Errorf("missing consumer")
+			}
+			state, err := o.store.State()
+			if err != nil {
+				return err
+			}
+			want := SequencePair{Consumer: seq, Stream: seq}
+			if state.Delivered != want || state.AckFloor != want {
+				return fmt.Errorf("expected %v, got %+v", want, state)
+			}
+			return nil
+		})
+		return o
+	}
+
+	consume(5)
+	leader := c.consumerLeader(globalAccountName, "TEST", "C")
+	var follower *Server
+	for _, s := range c.servers {
+		if s != client && s != leader {
+			follower = s
+			break
+		}
+	}
+	require_NotNil(t, follower)
+	waitState(follower, 5)
+	follower.Shutdown()
+	follower.WaitForShutdown()
+
+	msg, err := nc.Request("$JS.API.CONSUMER.RESET.TEST.C", []byte(`{"seq":1}`), 5*time.Second)
+	require_NoError(t, err)
+	var resp JSApiConsumerResetResponse
+	require_NoError(t, json.Unmarshal(msg.Data, &resp))
+	require_True(t, resp.Error == nil)
+	consume(2)
+	o := waitState(c.consumerLeader(globalAccountName, "TEST", "C"), 2)
+	snap, err := o.store.EncodedState()
+	require_NoError(t, err)
+	require_NoError(t, o.raftNode().InstallSnapshot(snap, true))
+
+	follower = c.restartServer(follower)
+	waitState(follower, 2)
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "C", follower)
+	consume(1)
+	for _, s := range c.servers {
+		waitState(s, 3)
+	}
+}

@@ -9234,7 +9234,6 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 		}
 
 		if e.Type == EntrySnapshot {
-			// Always apply, an older snapshot is ignored by the store.
 			state, err := decodeConsumerState(e.Data)
 			if err != nil {
 				if mset, node := o.streamAndNode(); mset != nil && node != nil {
@@ -9245,7 +9244,13 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 				return err
 			}
 
-			if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
+			if ce.catchupSnapshot {
+				// The leader may have compacted a reset. Local replay and ordinary
+				// snapshot proposals still need the store's stale update check.
+				if err = o.store.ForceUpdate(state); err != nil {
+					return err
+				}
+			} else if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
 				o.mu.RLock()
 				s, acc, mset, name := o.srv, o.acc, o.mset, o.name
 				o.mu.RUnlock()
